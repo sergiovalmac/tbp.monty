@@ -1,5 +1,6 @@
 # Copyright 2025-2026 Thousand Brains Project
 # Copyright 2023-2024 Numenta Inc.
+# Portions Copyright (c) Microsoft Corporation.
 #
 # Copyright may exist in Contributors' modifications
 # and/or contributions to the work.
@@ -970,10 +971,18 @@ def format_columns_for_wandb(lm_dict):
     Returns:
         formatted lm_dict
     """
+    from omegaconf import DictConfig, ListConfig, OmegaConf  # noqa: PLC0415
+
     formatted_dict = copy.deepcopy(lm_dict)
     if "result" in formatted_dict and isinstance(formatted_dict["result"], list):
         new_result = "^".join(formatted_dict["result"])
         formatted_dict["result"] = new_result
+
+    # Convert OmegaConf containers to native Python types so wandb can
+    # JSON-serialize them.
+    for key, value in formatted_dict.items():
+        if isinstance(value, (ListConfig, DictConfig)):
+            formatted_dict[key] = OmegaConf.to_container(value, resolve=True)
 
     return formatted_dict
 
