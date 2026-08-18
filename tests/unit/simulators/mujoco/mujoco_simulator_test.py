@@ -1,4 +1,5 @@
 # Copyright 2025-2026 Thousand Brains Project
+# Portions Copyright (c) Microsoft Corporation.
 #
 # Copyright may exist in Contributors' modifications
 # and/or contributions to the work.
@@ -68,6 +69,17 @@ class MuJoCoSimulatorTestCase(ParametrizedTestCase):
             # 2. Check that the model was updated
             # This raises if it doesn't exist
             sim.model.geom(f"{shape}_0")
+
+    def test_add_habitat_primitive_object(self) -> None:
+        # Habitat-named primitives are routed to the
+        # HabitatPrimitiveObjectBuilder, which maps the name to a MuJoCo
+        # shape and scales it down by the Habitat factor.
+        with MuJoCoSimulator() as sim:
+            sim.add_object("cubeSolid")
+            geom = sim.spec.geom("cubeSolid_0")
+            assert geom.type == mjtGeom.mjGEOM_BOX
+            # Default scale (1, 1, 1) reduced by the 0.1 Habitat factor.
+            assert abs(float(geom.size[0]) - 0.1) < 1e-6
 
     def test_multiple_objects_have_different_ids(self) -> None:
         """Test that multiple objects have different IDs.

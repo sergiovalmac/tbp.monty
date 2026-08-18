@@ -1,4 +1,5 @@
 # Copyright 2025-2026 Thousand Brains Project
+# Portions Copyright (c) Microsoft Corporation.
 #
 # Copyright may exist in Contributors' modifications
 # and/or contributions to the work.
@@ -10,20 +11,18 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol, Sequence
+from typing import TYPE_CHECKING, Callable, Sequence, cast
 
 from mujoco import (
     MjData,
     MjModel,
-    MjsBody,
     MjSpec,
     Renderer,
     mj_forward,
     mjtGeom,
     mjtLightType,
-    mjtTexture,
-    mjtTextureRole,
 )
+from mujoco.viewer import launch_passive
 from typing_extensions import Self, override
 
 from tbp.monty.frameworks.actions.actions import Action
@@ -37,32 +36,20 @@ from tbp.monty.frameworks.environments.environment import (
 from tbp.monty.frameworks.models.abstract_monty_classes import Observations
 from tbp.monty.frameworks.models.motor_system_state import ProprioceptiveState
 from tbp.monty.frameworks.sensors import Resolution2D, SensorConfig, SensorID
-from tbp.monty.geometry import Rotation
 from tbp.monty.math import IDENTITY_QUATERNION, ZERO_VECTOR, QuaternionWXYZ, VectorXYZ
 from tbp.monty.simulators.mujoco.agents import Agent
-from tbp.monty.simulators.mujoco.objects import (
-    ObjectMetadata,
-    load_object_metadata,
+from tbp.monty.simulators.mujoco.object_builders import (
+    DataPathNotConfigured,
+    MissingObjectModel,
+    MissingObjectTexture,
+    ObjectBuilderFactory,
+    UnknownObjectType,
 )
 
 if TYPE_CHECKING:
-    from types import TracebackType
-
-__all__ = [
-    "DEFAULT_RESOLUTION",
-    "ActuateMethodMissing",
-    "DataPathNotConfigured",
-    "MissingObjectModel",
-    "MissingObjectTexture",
-    "MuJoCoSimulator",
-    "UnknownObjectType",
-]
+    from functools import partial
 
 logger = logging.getLogger(__name__)
-
-# Scaling factor to make MuJoCo primitives roughly the same size
-# as their Habitat counterparts. This was determined by trial and error.
-HABITAT_SCALING_FACTOR = (0.1, 0.1, 0.1)
 
 # Map of names to MuJoCo primitive object types
 PRIMITIVE_OBJECTS = {
@@ -73,54 +60,24 @@ PRIMITIVE_OBJECTS = {
     "sphere": mjtGeom.mjGEOM_SPHERE,
 }
 
-# Define primitives with the same names as Habitat uses so we don't
-# have to define new environment interface configurations during the
-# transition period.
-# TODO: remove once Habitat is gone and the test configs are updated to use
-#   MuJoCo names for these objects.
-HABITAT_PRIMITIVE_OBJECTS = {
-    "capsule3DSolid": mjtGeom.mjGEOM_CAPSULE,
-    "cubeSolid": mjtGeom.mjGEOM_BOX,
-    "cylinderSolid": mjtGeom.mjGEOM_CYLINDER,
-    # We're substituting a sphere for a cone because MuJoCo lacks a
-    # cone primitive object as an option.
-    "coneSolid": mjtGeom.mjGEOM_SPHERE,
-}
-
 # Default rendering resolution in the event that there are no sensor
 # configurations, e.g. in tests.
 DEFAULT_RESOLUTION = Resolution2D(width=64, height=64)
 
 
-class MuJoCoAgentFactory(Protocol):
-    """Protocol for the partially applied Agent constructors from Hydra.
+MuJoCoAgentFactory = Callable[["MuJoCoSimulator"], Agent]
 
-    This describes the parts of the callable Agent constructor and
-    the `partial` type that we want to use.
-    """
-
-    def __call__(self, sim: MuJoCoSimulator) -> Agent: ...
-
-    @property
-    def keywords(self) -> dict[str, Any]:
-        # The return type matches the type of the `partial.keywords` property.
-        ...
-
-
-class UnknownObjectType(RuntimeError):
-    """An unknown object type is requested."""
-
-
-class MissingObjectModel(RuntimeError):
-    """An object type is missing an object model file."""
-
-
-class MissingObjectTexture(RuntimeError):
-    """An object type is missing a texture file."""
-
-
-class DataPathNotConfigured(RuntimeError):
-    """The simulator data_path is not configured and a custom object is requested."""
+__all__ = [
+    "DEFAULT_RESOLUTION",
+    "PRIMITIVE_OBJECTS",
+    "ActuateMethodMissing",
+    "DataPathNotConfigured",
+    "MissingObjectModel",
+    "MissingObjectTexture",
+    "MuJoCoAgentFactory",
+    "MuJoCoSimulator",
+    "UnknownObjectType",
+]
 
 
 class ActuateMethodMissing(RuntimeError):
@@ -150,21 +107,21 @@ class MuJoCoSimulator(SimulatedObjectEnvironment):
     spec: MjSpec
     model: MjModel
     data: MjData
-    id_to_semantic_id: dict[ObjectID, SemanticID]
 
     _data_path: Path | None
     _raise_actuate_missing: bool
     _agent_partials: Sequence[MuJoCoAgentFactory]
     _agents: dict[AgentID, Agent]
-    _loaded_custom_types: set[str]
     _object_count: int
     _renderers: dict[tuple[int, int], Renderer]
+    id_to_semantic_id: dict[ObjectID, SemanticID]
 
     def __init__(
         self,
         agents: Sequence[MuJoCoAgentFactory] | None = None,
         data_path: str | Path | None = None,
         raise_actuate_missing: bool = True,
+        show_viewer: bool = False,
     ) -> None:
         """Constructs a MuJoCo simulated environment.
 
@@ -175,24 +132,33 @@ class MuJoCoSimulator(SimulatedObjectEnvironment):
             data_path: the path to where custom object data should be loaded from.
             raise_actuate_missing: whether to raise an exception when an agent
               does not have an actuate method for an Action.
+            show_viewer: whether to open an interactive MuJoCo viewer window
+              that mirrors the simulation state.
         """
         self.spec = MjSpec()
         self.model = self.spec.compile()
         self.data = MjData(self.model)
-        self.id_to_semantic_id = self._default_id_mapping()
-
         self._data_path = Path(data_path) if data_path else None
-        self._loaded_custom_types: set[str] = set()
+        self._object_builders = ObjectBuilderFactory(self._data_path)
         self._raise_actuate_missing = raise_actuate_missing
-        self._renderers = {}
+
         self._agent_partials = [] if agents is None else agents
         self._agents = {}
         self._create_agents()
 
         # Track how many objects we add to the environment.
-        # This is used to give added objects unique names.
+        # Note: We can't use the `model.ngeoms` for this since that will include parts
+        # of the agents, especially when we start to add more structure to them.
         self._object_count = 0
+        # Names of object bodies that have a free joint and can be grasped.
+        self._graspable_object_bodies: list[str] = []
+        # Maps MuJoCo object (geom) ids to the semantic ids assigned to the
+        # objects they belong to, used for segmentation rendering.
+        self.id_to_semantic_id = self._default_id_mapping()
 
+        self._show_viewer = show_viewer
+        self._viewer = None
+        self._renderers = {}
         self._recompile()
 
     def _recompile(self) -> None:
@@ -205,6 +171,23 @@ class MuJoCoSimulator(SimulatedObjectEnvironment):
         self._close_renderers()
         # Step the simulation so all objects are in their initial positions.
         mj_forward(self.model, self.data)
+        self._reopen_viewer()
+
+    def _reopen_viewer(self) -> None:
+        """(Re)open the interactive viewer after the model is recompiled."""
+        if not self._show_viewer:
+            return
+        if self._viewer is not None and self._viewer.is_running():
+            self._viewer.close()
+        self._viewer = launch_passive(self.model, self.data)
+        self._viewer.sync()
+
+    def _sync_viewer(self) -> None:
+        """Sync the viewer to reflect the current data state."""
+        if not self._show_viewer:
+            return
+        if self._viewer is not None and self._viewer.is_running():
+            self._viewer.sync()
 
     def _configure_spec_settings(self) -> None:
         """Set all the relevant global settings on the spec object."""
@@ -218,15 +201,6 @@ class MuJoCoSimulator(SimulatedObjectEnvironment):
         g = self.spec.visual.global_
         g.offheight = render_resolution.height
         g.offwidth = render_resolution.width
-        # Habitat used a znear and zfar of 0.01 and 1000.0 respectively. MuJoCo
-        # lets us set these values directly, but it multiplies them by an `extent`
-        # value, which defaults to 2.0. Trying to set this to 1.0 and then setting
-        # the Z clipping values to match Habitat, we see a reduction in depth accuracy.
-        # By leaving the `extent` alone and setting values that will result in matching
-        # the Habitat values, we get better depth values, and avoid near clipping
-        # issues we were getting with the default znear of `0.01`.
-        self.spec.visual.map.znear = 0.005
-        self.spec.visual.map.zfar = 500.0
 
     def _configure_lights(self) -> None:
         """Configure the lights as needed.
@@ -250,9 +224,8 @@ class MuJoCoSimulator(SimulatedObjectEnvironment):
         self.spec.visual.headlight.specular = (0.0, 0.0, 0.0)
         # Add a directional light on the "front" side of the object.
         self.spec.worldbody.add_light(
-            pos=(0, 0.0, 0.2),
+            pos=(0, 0, 0.2),
             diffuse=(0.6, 0.6, 0.6),
-            specular=(0.1, 0.1, 0.1),
             type=mjtLightType.mjLIGHT_DIRECTIONAL,
         )
 
@@ -293,9 +266,14 @@ class MuJoCoSimulator(SimulatedObjectEnvironment):
         max_width = max_height = 0
         # Introspect the agent partials to determine what the original sensor
         # configs were, so we can determine the maximum resolution needed.
-        agent_sensor_cfgs: list[dict[SensorID, SensorConfig]] = [
-            p.keywords["sensor_configs"] for p in self._agent_partials
-        ]
+        agent_sensor_cfgs: list[dict[SensorID, SensorConfig]] = []
+        for p in cast("list[partial[Agent]]", self._agent_partials):
+            agent_sensor_cfgs.append(p.keywords["sensor_configs"])
+            # Wrist/gripper-mounted cameras live in a separate kwarg but
+            # still render through the shared offscreen buffer.
+            wrist_cfgs = p.keywords.get("wrist_sensor_configs")
+            if wrist_cfgs:
+                agent_sensor_cfgs.append(wrist_cfgs)
         for sensor_cfgs in agent_sensor_cfgs:
             for sensor_cfg in sensor_cfgs.values():
                 max_height = max(max_height, sensor_cfg.resolution.height)
@@ -306,9 +284,10 @@ class MuJoCoSimulator(SimulatedObjectEnvironment):
         self.spec = MjSpec()
         self._create_agents()
         self._recompile()
-        self.id_to_semantic_id = self._default_id_mapping()
         self._object_count = 0
-        self._loaded_custom_types = set()
+        self._graspable_object_bodies = []
+        self._object_builders.reset()
+        self.id_to_semantic_id = self._default_id_mapping()
 
     @override
     def add_object(
@@ -319,198 +298,65 @@ class MuJoCoSimulator(SimulatedObjectEnvironment):
         scale: VectorXYZ = (1.0, 1.0, 1.0),
         semantic_id: SemanticID | None = None,
         primary_target_object: ObjectID | None = None,
+        graspable: bool = False,
     ) -> ObjectInfo:
-        obj_name = f"{name}_{self._object_count}"
+        bodies_before = {b.name for b in self.spec.bodies} if graspable else set()
+        geom_names_before = {self.model.geom(i).name for i in range(self.model.ngeom)}
 
-        if name in PRIMITIVE_OBJECTS:
-            self._add_primitive_object(obj_name, name, position, rotation, scale)
-        elif name in HABITAT_PRIMITIVE_OBJECTS:
-            # Habitat primitive objects are much smaller than the default MuJoCo ones
-            # so we need to adjust the default scale.
-            scale = (
-                scale[0] * HABITAT_SCALING_FACTOR[0],
-                scale[1] * HABITAT_SCALING_FACTOR[1],
-                scale[2] * HABITAT_SCALING_FACTOR[2],
-            )
-            self._add_primitive_object(obj_name, name, position, rotation, scale)
-        else:
-            self._add_custom_object(obj_name, name, position, rotation, scale)
+        builder = self._object_builders.builder_for(name)
+        builder.add_to_spec(
+            self.spec,
+            self._object_count,
+            position,
+            rotation,
+            scale,
+            name,
+            movable=graspable,
+        )
 
-        self._recompile()
+        if graspable:
+            self._register_graspable(name, bodies_before)
         self._object_count += 1
 
-        added_obj = self.model.geom(obj_name)
-        # MuJoCo gives us NumPy arrays because `geom()` returns an accessor object
-        # for the arrays in the model associated with the geom. We can assume `type`
-        # always returns a single element array and just take the first element.
-        # See https://mujoco.readthedocs.io/en/latest/python.html#named-access
-        if semantic_id is None:
-            semantic_id = SemanticID(added_obj.type[0])
-        object_id = ObjectID(added_obj.id)
-        self.id_to_semantic_id[object_id] = semantic_id
+        self._recompile()
+
+        # Map every MuJoCo geom id belonging to the new object to a semantic id
+        # so segmentation rendering can recover it. When no semantic id is
+        # provided, fall back to the geom's primitive type, mirroring the
+        # Habitat simulator's behaviour.
+        object_id = ObjectID(self._object_count)
+        object_semantic_id = semantic_id
+        for i in range(self.model.ngeom):
+            geom = self.model.geom(i)
+            if geom.name in geom_names_before:
+                continue
+            geom_semantic_id = (
+                semantic_id if semantic_id is not None else SemanticID(geom.type[0])
+            )
+            self.id_to_semantic_id[ObjectID(geom.id)] = geom_semantic_id
+            object_id = ObjectID(geom.id)
+            object_semantic_id = geom_semantic_id
 
         return ObjectInfo(
             object_id=object_id,
-            semantic_id=semantic_id,
+            semantic_id=object_semantic_id,
         )
 
-    def _add_custom_object(
-        self,
-        obj_name: str,
-        object_type: str,
-        position: VectorXYZ,
-        rotation: QuaternionWXYZ,
-        scale: VectorXYZ,
-    ) -> None:
-        """Adds a custom object loaded from the data_path to the scene.
+    @property
+    def graspable_object_bodies(self) -> list[str]:
+        """Body names of objects that can be grasped (free-joint bodies)."""
+        return list(self._graspable_object_bodies)
 
-        This assumes that each object's files are stored in a directory in the
-        `data_path` matching the shape_type. It should contain the mesh in
-        'textured.obj', the texture in 'texture_map.png', as well as a 'metadata.json'
-        file with additional information we need to correctly add the object to
-        the scene.
-
-        Arguments:
-            obj_name: Name for the object in the scene.
-            object_type: Type of object to add, determines directory to look in.
-            position: Initial position of the object.
-            rotation: Initial orientation of the object.
-            scale: Initial scale of the object.
-        """
-        if scale != (1.0, 1.0, 1.0):
-            # TODO: In order to support this, we need to update the
-            #  object loading code to set the scale on the "mesh" object,
-            #  which also means we need to track loaded objects with the
-            #  scale included.
-            raise NotImplementedError(
-                "Custom objects do not currently support "
-                "'scale' other than (1.0, 1.0, 1.0)."
-            )
-
-        if object_type not in self._loaded_custom_types:
-            self._load_custom_object(object_type)
-
-        self.spec.worldbody.add_geom(
-            name=obj_name,
-            type=mjtGeom.mjGEOM_MESH,
-            meshname=f"{object_type}_mesh",
-            material=f"{object_type}_mat",
-            pos=position,
-            quat=rotation,
-        )
-
-    def _load_custom_object(self, object_type: str) -> None:
-        """Loads a custom object from the data_path into the spec.
-
-        This should only be done once per custom object type.
+    def _register_graspable(self, name: str, bodies_before: set[str]) -> None:
+        """Track the body of a just-added movable object for grasping.
 
         Raises:
-            DataPathNotConfigured: if data_path is not configured
-            UnknownObjectType: When the directory for the object_type is missing.
-            MissingObjectTexture: When the texture map is missing.
-            MissingObjectModel: When the object is missing.
+            UnknownObjectType: If the object did not add a graspable body.
         """
-        if not self._data_path:
-            raise DataPathNotConfigured(
-                "Cannot load custom objects in simulator, "
-                "'data_path' is not configured."
-            )
-        path = self._data_path / object_type
-        texture_path = path / "texture_map.png"
-        model_path = path / "textured.obj"
-
-        if not path.exists():
-            raise UnknownObjectType(f"Unknown object type: {object_type}")
-        if not texture_path.exists():
-            raise MissingObjectTexture(
-                f"The {object_type} is missing 'texture_map.png'."
-            )
-        if not model_path.exists():
-            raise MissingObjectModel(f"The {object_type} is missing 'textured.obj'.")
-
-        # MuJoCo doesn't seem to be able to load the referenced texture from the
-        # 'texture.obj' file directly, so we have to load the texture separately and
-        # create a material for it that we can add to the mesh.
-        self.spec.add_texture(
-            name=f"{object_type}_tex",
-            type=mjtTexture.mjTEXTURE_2D,
-            file=str(texture_path),
-        )
-        mat = self.spec.add_material(
-            name=f"{object_type}_mat",
-        )
-        mat.textures[mjtTextureRole.mjTEXROLE_RGB] = f"{object_type}_tex"
-
-        metadata_path = path / "metadata.json"
-        if metadata_path.exists():
-            metadata = load_object_metadata(metadata_path, object_type)
-        else:
-            metadata = ObjectMetadata()
-
-        self.spec.add_mesh(
-            name=f"{object_type}_mesh",
-            file=str(model_path),
-            refquat=metadata.refquat,
-            refpos=metadata.refpos,
-        )
-
-        self._loaded_custom_types.add(object_type)
-
-    def _add_primitive_object(
-        self,
-        obj_name: str,
-        object_type: str,
-        position: VectorXYZ,
-        rotation: QuaternionWXYZ,
-        scale: VectorXYZ,
-    ) -> None:
-        """Adds a built-in MuJoCo primitive geom to the scene spec.
-
-        Arguments:
-            obj_name: Name for the object in the scene.
-            object_type: The primitive object type to add.
-            position: Initial position of the object.
-            rotation: Initial orientation of the object.
-            scale: Initial scale of the object.
-        """
-        # In Habitat, the capsule is initially oriented with the round portions at the
-        # top and bottom along the vertical Y axis. MuJoCo places the capsule with the
-        # round ends pointing towards and away from the agent along the Z axis.
-        # To mimic Habitat's behaviour, we need to rotate the primitive object to
-        # include that orientation change.
-        habitat_correction_rot = Rotation.from_euler("x", -90, degrees=True)
-        rotation_rot = Rotation.from_quat(rotation)
-        rotation_rot = rotation_rot * habitat_correction_rot
-        rotation_quat = rotation_rot.as_quat()
-
-        world_body: MjsBody = self.spec.worldbody
-
-        # TODO: remove try and except clauses when Habitat is removed
-        try:
-            geom_type = PRIMITIVE_OBJECTS[object_type]
-        except KeyError:
-            geom_type = HABITAT_PRIMITIVE_OBJECTS[object_type]
-
-        if geom_type == mjtGeom.mjGEOM_CAPSULE:
-            # Apply a scaling factor to the second scale parameter to match
-            # Habitat's capsule dimensions. For the "capsule" geom, MuJoCo
-            # only uses the first and second parts of scale to define the
-            # radius of the end spheres and the half-length of the cylinder
-            # portion in the middle.
-            scale = (
-                scale[0],
-                scale[1] * 0.75,
-                scale[2],
-            )
-
-        # TODO: should we encapsulate primitive objects into bodies?
-        world_body.add_geom(
-            name=obj_name,
-            type=geom_type,
-            size=scale,
-            pos=position,
-            quat=rotation_quat,
-        )
+        new_bodies = [b for b in self.spec.bodies if b.name not in bodies_before]
+        if not new_bodies:
+            raise UnknownObjectType(f"Object {name!r} did not add a graspable body.")
+        self._graspable_object_bodies.append(new_bodies[0].name)
 
     @property
     def observations(self) -> Observations:
@@ -547,15 +393,20 @@ class MuJoCoSimulator(SimulatedObjectEnvironment):
                     continue
                 raise
         mj_forward(self.model, self.data)
+        self._sync_viewer()
         return self.observations, self.states
 
     def reset(self) -> tuple[Observations, ProprioceptiveState]:
         for agent in self._agents.values():
             agent.reset()
         mj_forward(self.model, self.data)
+        self._sync_viewer()
         return self.observations, self.states
 
     def close(self) -> None:
+        if self._viewer is not None and self._viewer.is_running():
+            self._viewer.close()
+        self._viewer = None
         self._close_renderers()
 
     def _close_renderers(self) -> None:
@@ -566,12 +417,7 @@ class MuJoCoSimulator(SimulatedObjectEnvironment):
     def __enter__(self) -> Self:
         return self
 
-    def __exit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc_val: BaseException | None,
-        exc_tb: TracebackType | None,
-    ) -> bool | None:
+    def __exit__(self, exc_type, exc_val, exc_tb):
         self.close()
 
     @staticmethod

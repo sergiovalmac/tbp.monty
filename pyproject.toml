@@ -63,7 +63,12 @@ simulator_habitat = [
     'habitat_sim;python_version=="3.9"', # imported via conda (aihabitat::habitat-sim)
 ]
 simulator_mujoco = [
-    'mujoco'
+    # Requires the procedural MjSpec API: static ``MjSpec.from_file`` and
+    # spec element accessors/``delete`` (mujoco >= 3.2.4). These wheels need
+    # Python >= 3.9, so the mujoco simulator is unsupported on the legacy
+    # Python 3.8 conda environment.
+    'mujoco>=3.2.4',
+    'trimesh',  # mesh loading/conversion for the YCB object builder
 ]
 analysis = [
     'ipython',
