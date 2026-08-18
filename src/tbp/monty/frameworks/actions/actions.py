@@ -1,5 +1,6 @@
 # Copyright 2025-2026 Thousand Brains Project
 # Copyright 2024 Numenta Inc.
+# Portions Copyright (c) Microsoft Corporation.
 #
 # Copyright may exist in Contributors' modifications
 # and/or contributions to the work.
@@ -11,7 +12,7 @@
 from __future__ import annotations
 
 from json import JSONDecoder, JSONEncoder
-from typing import TYPE_CHECKING, Any, Generator
+from typing import TYPE_CHECKING, Any, Generator, TypeVar
 
 from numpy.random import RandomState
 from pydantic.alias_generators import to_snake
@@ -70,6 +71,8 @@ __all__ = [
     "TurnRightActionSampler",
     "TurnRightActuator",
 ]
+
+ACTUATOR = TypeVar("ACTUATOR")
 
 
 @runtime_checkable
@@ -391,6 +394,9 @@ class SetAgentPose(Action):
     def act(self, actuator: SetAgentPoseActuator) -> None:
         actuator.actuate_set_agent_pose(self)
 
+    def __repr__(self):
+        return f"{self.__class__.__name__}({self.location=}, {self.rotation_quat=})"
+
 
 class SetSensorPitchActionSampler(Protocol):
     def sample_set_sensor_pitch(
@@ -459,6 +465,9 @@ class SetSensorPose(Action):
     def act(self, actuator: SetSensorPoseActuator) -> None:
         actuator.actuate_set_sensor_pose(self)
 
+    def __repr__(self):
+        return f"{self.__class__.__name__}({self.location=}, {self.rotation_quat=})"
+
 
 class SetSensorRotationActionSampler(Protocol):
     def sample_set_sensor_rotation(
@@ -485,6 +494,9 @@ class SetSensorRotation(Action):
 
     def act(self, actuator: SetSensorRotationActuator) -> None:
         actuator.actuate_set_sensor_rotation(self)
+
+    def __repr__(self):
+        return f"{self.__class__.__name__}({self.rotation_quat=})"
 
 
 class SetYawActionSampler(Protocol):

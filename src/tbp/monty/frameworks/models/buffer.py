@@ -1,5 +1,6 @@
 # Copyright 2025-2026 Thousand Brains Project
 # Copyright 2022-2024 Numenta Inc.
+# Portions Copyright (c) Microsoft Corporation.
 #
 # Copyright may exist in Contributors' modifications
 # and/or contributions to the work.
