@@ -1,4 +1,6 @@
 # @package _global_
+# Portions Copyright (c) Microsoft Corporation.
+
 
 defaults:
   - /monty: graph_exp500_e3_t3_tot2500

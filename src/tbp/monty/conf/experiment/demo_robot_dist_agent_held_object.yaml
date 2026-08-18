@@ -1,0 +1,80 @@
+# @package _global_
+# Copyright (c) Microsoft Corporation.
+#
+# Grasp-and-observe with a SINGLE robot agent (agent_id_0): the UR5e + 2F-85
+# gripper grasps the object and holds it in front of two wrist cameras
+# (patch + view_finder) mounted on the gripper. There is no external observer
+# and the arm does not move; Monty observes the held object through the fixed
+# wrist cameras. MuJoCoHeldObjectInterface places + grasps the object at the
+# gripper TCP each episode.
+#
+# TODO(step 2): the motor policy still moves the arm. The intended setup keeps
+# the arm fixed and instead moves the patch within the (view_finder) camera
+# field; and switches to evaluation (do_eval) against a pretrained model.
+
+defaults:
+  - /monty: evidencegraph_exp1000_emin_t3_tot2500
+  - /monty/motor_system_config: distant_5
+  - /monty/learning_module: evidence_1lm_nn5_dod003
+  - /monty/sensor_module: camera_dist_delta_salience
+  - /monty/connectivity: 1lm_1sm
+  - /environment: mujoco_ycb_held_object
+  - /logging: basic_warning_wandb_monty_runs
+
+experiment:
+  _target_: tbp.monty.frameworks.experiments.mujoco_pretraining_experiments.MuJoCoMontySupervisedObjectPretrainingExperiment
+  config:
+    do_train: true
+    do_eval: false
+    show_sensor_output: true
+    max_train_steps: 100
+    max_eval_steps: 500
+    max_total_steps: 200
+    n_train_epochs: ${constants.rotations_all_count}
+    n_eval_epochs: 1
+    model_name_or_path: ""
+    match_criterion:
+      _target_: tbp.monty.experiment.match_criteria.AnyLMsMatch
+      count: 1
+    seed: 42
+    supervised_lm_ids: all
+    python_log_level: INFO
+    logging:
+      run_name: demo_robot_dist_agent_held_object
+    environment:
+      env_init_args:
+        show_viewer: true
+      patch_zoom: 12
+    monty_config:
+      monty_args:
+        num_exploratory_steps: 500
+    train_env_interface_class: &env_interface_class ${monty.class:tbp.monty.simulators.mujoco.held_object_interface.MuJoCoHeldObjectInterface}
+    train_env_interface_args: &env_interface_args
+      holder_agent_id: agent_id_0
+      tcp_site_name: gripper/tcp
+      # Where the object sits in the gripper, in the gripper base frame:
+      #   object_offset: [X, Y, Z] position offset from the TCP (metres)
+      #   object_angles: [ROLL, PITCH, YAW] mounting orientation (degrees)
+      object_offset: [0.0, 0.0, 0.02]
+      object_angles: [0.0, 0, 0]
+      # How far to close the fingers after grasping. null keeps them open
+      # (unoccluded view for the observer); a float 0..1 closes to that
+      # fraction; "fit" closes just enough to touch the object.
+      finger_close: fit
+      object_names:
+      - banana
+      # Raw STL mesh loaded by STLObjectBuilder. Absolute path (via MONTY_DATA)
+      # so it resolves regardless of Hydra's runtime working directory.
+      # - ${path.expanduser:${oc.env:MONTY_DATA}/mujoco/objects/stl/my_objec.stl}
+      # - ${path.expanduser:${oc.env:MONTY_DATA}/mujoco/objects/my_object.obj}
+      object_init_sampler:
+        _target_: tbp.monty.frameworks.environments.object_init_samplers.Predefined
+        # The object is grasped at the gripper TCP; rotations vary the grasped
+        # orientation across epochs.
+        positions: [[0.0, 0.0, 0.0]]
+        rotations: ${constants.rotations_all}
+        scales: [[1.0, 1.0, 1.0]]
+      # No positioning procedures: the arm is fixed and the wrist cameras
+      # are already aimed at the grasped object.
+    eval_env_interface_class: *env_interface_class
+    eval_env_interface_args: *env_interface_args
