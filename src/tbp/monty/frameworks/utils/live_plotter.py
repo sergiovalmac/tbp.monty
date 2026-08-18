@@ -1,4 +1,5 @@
 # Copyright 2025-2026 Thousand Brains Project
+# Portions Copyright (c) Microsoft Corporation.
 #
 # Copyright may exist in Contributors' modifications
 # and/or contributions to the work.
@@ -38,12 +39,12 @@ class LivePlotter:
         pass
 
     def initialize_online_plotting(self):
-        self.fig, self.ax = plt.subplots(1, 3, figsize=(9, 6))
+        self.fig, self.ax = plt.subplots(1, 2, figsize=(9, 6))
         self.fig.subplots_adjust(top=1.1)
         # self.colorbar = self.fig.colorbar(None, fraction=0.046, pad=0.04)
         self.setup_camera_ax()
         self.setup_sensor_ax()
-        self.setup_mlh_ax()
+        # self.setup_mlh_ax()
 
     def hardcoded_assumptions(self, observation: Observations, model: Monty):
         """Extract some of the hardcoded assumptions from the observation.
@@ -83,7 +84,9 @@ class LivePlotter:
         ]["rgba"]
         if hasattr(first_learning_module, "get_current_mlh"):
             mlh = first_learning_module.get_current_mlh()
-            if mlh["graph_id"] == "no_observations_yet":
+            if mlh["graph_id"] == "no_observations_yet" or mlh["graph_id"].startswith(
+                "new_object"
+            ):
                 mlh_model = None
             else:
                 mlh_model = first_learning_module.graph_memory.get_graph(
@@ -107,8 +110,8 @@ class LivePlotter:
         first_sensor_module_raw_observations,
         first_sensor_depth,
         view_finder_rgba,
-        mlh,
-        mlh_model,
+        mlh,  # noqa: ARG002
+        mlh_model,  # noqa: ARG002
         step: int,
         is_saccade_on_image_data_loader=False,
     ) -> None:
@@ -121,9 +124,9 @@ class LivePlotter:
             is_saccade_on_image_data_loader,
         )
         self.show_patch(first_sensor_depth)
-        if mlh_model:
-            self.show_mlh(mlh, mlh_model)
-        plt.pause(0.00001)
+        # if mlh_model:
+        # self.show_mlh(mlh, mlh_model)
+        plt.pause(0.5)
 
     def show_view_finder(
         self,
@@ -164,7 +167,11 @@ class LivePlotter:
             self.ax[0].add_patch(square)
         if hasattr(first_learning_module, "get_current_mlh"):
             mlh = first_learning_module.get_current_mlh()
-            if mlh and mlh["graph_id"] != "no_observations_yet":
+            if (
+                mlh
+                and mlh["graph_id"] != "no_observations_yet"
+                and not mlh["graph_id"].startswith("new_object")
+            ):
                 graph_ids, evidences = first_learning_module.evidence_for_each_graph()
                 self.add_text(
                     mlh,
@@ -175,11 +182,21 @@ class LivePlotter:
                 )
 
     def show_patch(self, first_sensor_depth):
-        if self.depth_image:
-            self.depth_image.remove()
+        depth_image = first_sensor_depth
+        depth_vals = depth_image.flatten()
+        depth_vals = depth_vals[depth_vals < 1]
+        if not len(depth_vals):
+            self.depth_image = np.zeros_like(depth_image)
+            return
+        min_depth, max_depth = np.min(depth_vals), np.max(depth_vals)
+        depth_range = max_depth - min_depth
+        vmin = min(0, min_depth - depth_range * 0.1)
+        vmax = max_depth + depth_range * 0.1
         self.depth_image = self.ax[1].imshow(
             first_sensor_depth,
-            cmap="viridis_r",
+            cmap="gray_r",
+            vmin=vmin,
+            vmax=vmax,
         )
         # self.colorbar.update_normal(self.depth_image)
 
