@@ -1,0 +1,114 @@
+# @package _global_
+# Copyright (c) Microsoft Corporation.
+#
+# Minimal demo for the MuJoCo UR5e RobotDistantAgent with a single real YCB
+# object (a mug). The YCB mesh is loaded from the habitat YCB data via the
+# simulator's YCBObjectBuilder (short names like "mug" resolve to the prefixed
+# mesh dir "025_mug").
+#
+# As written below this runs INFERENCE (do_eval) against a model previously
+# learned by the training variant of this demo. To (re)train instead, set
+# do_train: true / do_eval: false. The env interface is shared by both modes
+# via the YAML anchor on train_env_interface_args.
+
+defaults:
+  - /monty: evidencegraph_exp1000_emin_t3_tot2500
+  - /monty/motor_system_config: distant_5
+  - /monty/learning_module: evidence_1lm_nn5_dod003
+  - /monty/sensor_module: camera_dist_delta_salience
+  - /monty/connectivity: 1lm_1sm
+  - /environment: mujoco_ycb_robot_dist_agent
+  - /logging: basic_warning_wandb_monty_runs
+
+experiment:
+  _target_: tbp.monty.frameworks.experiments.mujoco_pretraining_experiments.MuJoCoMontySupervisedObjectPretrainingExperiment
+  config:
+    do_train: true
+    do_eval: false
+    show_sensor_output: false
+    max_train_steps: 50
+    max_eval_steps: 500
+    max_total_steps: 100
+    n_train_epochs: ${constants.rotations_all_count}
+    n_eval_epochs: 1
+    # Directory containing the model.pt produced by a prior training run of this
+    # demo. Update the trailing epoch index if you retrain.
+    model_name_or_path: "" # ${path.expanduser:"~/tbp/results/monty/projects/monty_runs/demo_robot_dist_agent_ycb/10"}
+    match_criterion:
+      _target_: tbp.monty.experiment.match_criteria.AnyLMsMatch
+      count: 1
+    seed: 42
+    supervised_lm_ids: all
+    python_log_level: DEBUG
+    logging:
+      run_name: demo_robot_dist_agent_ycb_2
+    # Set show_viewer to true to open an interactive MuJoCo viewer window during
+    # the run. (Requires a display, e.g. WSLg or an X server.)
+    environment:
+      env_init_args:
+        show_viewer: false
+      patch_zoom: 12
+    # Higher-resolution overrides (scoped to this demo) to capture fine
+    # surface detail. Model node density is capped by the voxel grid AND fed by
+    # the observation stream -- both are raised here.
+    #   voxel edge = max_graph_size / num_model_voxels_per_dim = 0.15 / 200 = 0.75 mm
+    # (max_graph_size must exceed the object's diagonal; my_object.obj is ~124 mm, so
+    #  0.15 m leaves headroom while keeping voxels fine.)
+    # NOTE: graph building calls .to_dense() on the N^3 voxel grids, so RAM
+    # grows as num_model_voxels_per_dim^3 (200 -> ~0.4 GB; 500 -> ~6.5 GB OOM).
+    # Node count is also capped by max_nodes_per_graph (default 2000) anyway.
+    # WARNING: finer voxels + denser sampling + more steps make each of the 14
+    # training episodes much slower (no GPU). Dial num_exploratory_steps back
+    # first if it is too slow.
+    monty_config:
+      monty_args:
+        # More steps -> more of the surface is visited (better coverage).
+        num_exploratory_steps: 2000
+      learning_modules:
+        learning_module_0:
+          # Shrink the grid to fit the object and bump voxel count -> 0.75 mm voxels.
+          max_graph_size: 0.15
+          num_model_voxels_per_dim: 200
+          # Cap on graph nodes (top-k voxels by observation count). The model was
+          # hitting the default 2000; raise it so sparser regions are retained.
+          max_nodes_per_graph: 5000
+      sensor_modules:
+        sensor_module_0:
+          delta_thresholds:
+            # Emit an observation every ~1 mm of travel (was 1 cm default).
+            distance: 0.001
+            # ...and at least every 10 steps regardless of distance moved.
+            n_steps: 10
+    train_env_interface_class: &env_interface_class ${monty.class:tbp.monty.experiment.environment.OneObjectPerEpisodeInterface}
+    train_env_interface_args: &env_interface_args
+      object_names:
+      # - mug
+      - banana
+      # - bowl
+      # - apple
+      # - dice
+      # Raw STL mesh loaded by STLObjectBuilder. Absolute path (via MONTY_DATA)
+      # so it resolves regardless of Hydra's runtime working directory.
+      # - ${path.expanduser:${oc.env:MONTY_DATA}/mujoco/objects/stl/my_objec.stl}
+      # - ${path.expanduser:${oc.env:MONTY_DATA}/mujoco/objects/my_object.obj}
+      object_init_sampler:
+        _target_: tbp.monty.frameworks.environments.object_init_samplers.Predefined
+        # Same in-front, near-base-height pose the robot's home_qpos points at.
+        # YCB meshes are in metres at native size, so scale is 1.0.
+        positions: [[-0.673, -0.183, 0.253]]
+        rotations: ${constants.rotations_all}
+        scales: [[1.0, 1.0, 1.0]]
+      positioning_procedures:
+      - _target_: tbp.monty.simulators.mujoco.positioning_procedures.MuJoCoGetGoodViewFactory
+        agent_id: agent_id_0
+        sensor_id: view_finder
+        allow_translation: true
+        max_orientation_attempts: 5
+      - _target_: tbp.monty.simulators.mujoco.positioning_procedures.MuJoCoGetGoodViewFactory
+        agent_id: agent_id_0
+        sensor_id: patch
+        allow_translation: false
+        max_orientation_attempts: 10
+        central_region_radius: 8
+    eval_env_interface_class: *env_interface_class
+    eval_env_interface_args: *env_interface_args
