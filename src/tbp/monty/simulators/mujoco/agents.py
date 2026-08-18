@@ -1,4 +1,5 @@
 # Copyright 2026 Thousand Brains Project
+# Portions Copyright (c) Microsoft Corporation.
 #
 # Copyright may exist in Contributors' modifications
 # and/or contributions to the work.
@@ -117,6 +118,7 @@ class Embodiment(Agent):
         sensor_configs: dict[SensorID, SensorConfig],
         position: VectorXYZ = ZERO_VECTOR,
         rotation: QuaternionWXYZ = IDENTITY_QUATERNION,
+        world_frame_sensor_ids: set[SensorID] | None = None,
     ):
         self.id = agent_id
         self.sim = simulator
@@ -124,6 +126,10 @@ class Embodiment(Agent):
         self._initial_position = position
         self._initial_rotation = rotation
         self._sensor_configs = sensor_configs
+        # Sensors whose camera is mounted elsewhere in the model (e.g. on a
+        # gripper) rather than on this agent's sensor body. Their cameras are
+        # created externally and their pose is read from the compiled model.
+        self._world_frame_sensor_ids = world_frame_sensor_ids or set()
 
         # Create agent and sensors in MuJoCo
         agent_body: MjsBody = self.sim.spec.worldbody.add_body(
@@ -149,6 +155,9 @@ class Embodiment(Agent):
         )
 
         for sensor_id, sensor_cfg in self._sensor_configs.items():
+            if sensor_id in self._world_frame_sensor_ids:
+                # Camera is mounted elsewhere (added by the subclass).
+                continue
             sensor_body.add_camera(
                 name=f"{self.id}.{sensor_id}",
                 pos=sensor_cfg.position,
@@ -262,6 +271,9 @@ class Embodiment(Agent):
 
         sensor_states = {}
         for sensor_id, sensor_cfg in self._sensor_configs.items():
+            if sensor_id in self._world_frame_sensor_ids:
+                sensor_states[sensor_id] = self._world_frame_sensor_state(sensor_id)
+                continue
             # This code assumes that the position of the sensor body, or sensors
             # relative to the agent CANNOT change. This is because we use the
             # configured position of the sensor (rel. agent) to compute positions.
@@ -276,6 +288,32 @@ class Embodiment(Agent):
             position=self.position,
             rotation=qt.quaternion(*self.rotation),
             sensors=sensor_states,
+        )
+
+    def _world_frame_sensor_state(self, sensor_id: SensorID) -> SensorState:
+        """Compute a sensor's state from its compiled camera's world pose.
+
+        Used for cameras mounted elsewhere in the model (e.g. on a gripper)
+        rather than on the agent's sensor body, so their pose cannot be
+        derived from a fixed configured offset. The returned position and
+        rotation are expressed in the agent's frame, matching the convention
+        consumed by ``DepthTo3DLocations`` (world = agent_rot * sensor_rot,
+        agent_pos + R(agent_rot) @ sensor_pos).
+
+        Returns:
+            The sensor's pose relative to the agent body.
+        """
+        cam = self.sim.data.camera(f"{self.id}.{sensor_id}")
+        cam_pos = np.array(cam.xpos)
+        cam_rot = np.array(cam.xmat).reshape(3, 3)
+        agent_quat = qt.quaternion(*self.rotation)
+        agent_rot = qt.as_rotation_matrix(agent_quat)
+        sensor_pos_rel_agent = agent_rot.T @ (cam_pos - np.array(self.position))
+        sensor_rot_rel_agent = agent_rot.T @ cam_rot
+        sensor_quat = qt.from_rotation_matrix(sensor_rot_rel_agent)
+        return SensorState(
+            position=cast("VectorXYZ", tuple(sensor_pos_rel_agent)),
+            rotation=sensor_quat,
         )
 
     def reset(self) -> None:
